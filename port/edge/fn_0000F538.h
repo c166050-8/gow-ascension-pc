@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
+#include "gowa_sse41_rz.h"   /* build Compativel (SSE4.1, sem AVX2/FMA): FMA com arredondamento para zero em double */
 
 #ifndef GOWA_EDGE_NATIVO_ON_DEF
 #define GOWA_EDGE_NATIVO_ON_DEF
@@ -119,6 +120,40 @@ static inline int f538_dois(uint8_t* ls, uint32_t in, uint32_t out, __m256 A, __
     _mm256_storeu_si256((__m256i*)(ls + out), f538_bswap8(_mm256_castps_si256(f538_z8(m))));
     return 1;
 }
+#elif defined(SPU_SX_RZ) && defined(__SSE4_1__)
+/* build Compativel (x86-64-v2, sem AVX2/FMA): o mesmo calculo do ramo AVX2, 1 vertice por chamada em registradores de 128 bits.
+ * A FMA com arredondamento para zero sai de gowa_fmadd_rz_ps (double); conferida bit a bit contra vfmadd e contra f538_dois. */
+#define F538_VETOR 3
+static inline __m128 f538_z4(__m128 x)   /* expoente 0 -> +0 */
+{
+    const __m128i i = _mm_castps_si128(x);
+    const __m128i nz = _mm_cmpeq_epi32(_mm_and_si128(i, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
+    return _mm_castsi128_ps(_mm_andnot_si128(nz, i));
+}
+static inline __m128i f538_bswap4(__m128i v)
+{
+    return _mm_shuffle_epi8(v, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
+}
+static inline __m128 f538_k4(u128 k) { return f538_z4(_mm_loadu_ps((const float*)k._u32)); }
+/* 1 vertice; o MXCSR da thread da SPU arredonda para zero. Operandos e intermediarios sao zerados de forma explicita
+ * (serve com ou sem MXCSR.DAZ). Fora do alcance (|r| >= 0x7F7FFFFF) pelo maximo dos modulos de todos os resultados. */
+static inline int f538_um(uint8_t* ls, uint32_t in, uint32_t out, __m128 A, __m128 B, __m128 C, __m128 D)
+{
+    const __m128i mod = _mm_set1_epi32(0x7FFFFFFF);
+    const __m128 v = f538_z4(_mm_castsi128_ps(f538_bswap4(_mm_loadu_si128((const __m128i*)(ls + in)))));
+    __m128 m = _mm_mul_ps(v, A);
+    __m128i mx = _mm_and_si128(_mm_castps_si128(m), mod);
+    m = gowa_fmadd_rz_ps(_mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 3, 2, 1)), B, f538_z4(m));
+    mx = _mm_max_epu32(mx, _mm_and_si128(_mm_castps_si128(m), mod));
+    m = gowa_fmadd_rz_ps(_mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 0, 3, 2)), C, f538_z4(m));
+    mx = _mm_max_epu32(mx, _mm_and_si128(_mm_castps_si128(m), mod));
+    m = gowa_fmadd_rz_ps(_mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 1, 0, 3)), D, f538_z4(m));
+    mx = _mm_max_epu32(mx, _mm_and_si128(_mm_castps_si128(m), mod));
+    const __m128i ruim = _mm_cmpgt_epi32(mx, _mm_set1_epi32(0x7F7FFFFE));
+    if (!_mm_testz_si128(ruim, ruim)) return 0;
+    _mm_storeu_si128((__m128i*)(ls + out), f538_bswap4(_mm_castps_si128(f538_z4(m))));
+    return 1;
+}
 #else
 #define F538_VETOR 0
 #endif
@@ -144,6 +179,8 @@ static __attribute__((noinline)) int fn_0000F538_nativo(spu_context* ctx)
     const __m512 A = f538_k(a), B = f538_k(b), C = f538_k(c), D = f538_k(d);
 #elif F538_VETOR == 2
     const __m256 A = f538_k8(a), B = f538_k8(b), C = f538_k8(c), D = f538_k8(d);
+#elif F538_VETOR == 3
+    const __m128 A = f538_k4(a), B = f538_k4(b), C = f538_k4(c), D = f538_k4(d);
 #endif
     for (uint32_t j = 0; j < g; j++) {
         const uint32_t pi = in + 128u * j, po = out + 128u * j;
@@ -159,6 +196,10 @@ static __attribute__((noinline)) int fn_0000F538_nativo(spu_context* ctx)
         const int nb = 4, vb = 2;
         int ok[4] = { f538_dois(tmp, 0, 0, A, B, C, D), f538_dois(tmp, 32, 32, A, B, C, D),
                       f538_dois(tmp, 64, 64, A, B, C, D), f538_dois(tmp, 96, 96, A, B, C, D) };
+#elif F538_VETOR == 3
+        const int nb = 8, vb = 1;
+        int ok[8];
+        for (int k = 0; k < 8; k++) ok[k] = f538_um(tmp, 16u * (uint32_t)k, 16u * (uint32_t)k, A, B, C, D);
 #else
         const int nb = 1, vb = 8;
         int ok[1] = { 0 };
